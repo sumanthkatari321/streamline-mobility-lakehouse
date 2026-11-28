@@ -1,0 +1,114 @@
+services:
+  redpanda:
+    image: redpandadata/redpanda:v24.3.9
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp=1
+      - --memory=1G
+      - --reserve-memory=0M
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+    ports:
+      - "19092:19092"
+      - "19644:9644"
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: minio/minio:RELEASE.2025-02-07T23-21-09Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: lakehouse
+      MINIO_ROOT_PASSWORD: lakehouse123
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  create-bucket:
+    image: minio/mc:RELEASE.2025-02-08T19-14-21Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "mc alias set local http://minio:9000 lakehouse lakehouse123
+      && mc mb --ignore-existing local/lakehouse"
+
+  nessie:
+    image: projectnessie/nessie:0.104.5
+    depends_on:
+      create-bucket:
+        condition: service_completed_successfully
+    ports:
+      - "19120:19120"
+    environment:
+      QUARKUS_HTTP_PORT: 19120
+      nessie.server.authentication.enabled: "false"
+
+  jobmanager:
+    build:
+      context: ./flink
+    image: streamline-flink:1.20.2
+    command: jobmanager
+    ports:
+      - "8081:8081"
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        state.backend: rocksdb
+        state.checkpoints.dir: s3://lakehouse/checkpoints
+        s3.endpoint: http://minio:9000
+        s3.path.style.access: true
+        s3.access-key: lakehouse
+        s3.secret-key: lakehouse123
+    volumes:
+      - ./flink:/opt/flink/sql:ro
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      create-bucket:
+        condition: service_completed_successfully
+      nessie:
+        condition: service_started
+
+  taskmanager:
+    image: streamline-flink:1.20.2
+    command: taskmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 2
+        state.backend: rocksdb
+        state.checkpoints.dir: s3://lakehouse/checkpoints
+        s3.endpoint: http://minio:9000
+        s3.path.style.access: true
+        s3.access-key: lakehouse
+        s3.secret-key: lakehouse123
+    depends_on:
+      - jobmanager
+
+  trino:
+    image: trinodb/trino:476
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./config/iceberg.properties:/etc/trino/catalog/iceberg.properties:ro
+    depends_on:
+      - nessie
+      - minio
+
+volumes:
+  minio-data:
